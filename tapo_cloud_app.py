@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import mimetypes
 import os
@@ -76,7 +77,15 @@ def load_app_settings() -> dict:
     except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
         return {"theme": "system"}
     theme = value.get("theme") if isinstance(value, dict) else None
-    return {"theme": theme if theme in VALID_THEMES else "system"}
+    settings = {"theme": theme if theme in VALID_THEMES else "system"}
+    hidden = value.get("hidden_camera_ids") if isinstance(value, dict) else None
+    if isinstance(hidden, list):
+        settings["hidden_camera_ids"] = sorted(
+            {str(camera_id) for camera_id in hidden if str(camera_id).strip()}
+        )
+    else:
+        settings["hidden_camera_ids"] = []
+    return settings
 
 
 def save_app_settings(settings: dict) -> None:
@@ -1361,10 +1370,15 @@ class CloudAppState:
     def public_camera(self, index: int) -> dict:
         device = self.devices[index]
         cloud_status = device.get("status")
+        device_id = str(device.get("deviceId") or f"camera-{index}")
+        selection_id = hashlib.sha256(device_id.encode("utf-8")).hexdigest()[:16]
         privacy, privacy_error = self.privacy_state(index)
         ptz, ptz_error = self.ptz_state(index)
         return {
             "id": index,
+            # Stable opaque identifier used only for local camera visibility
+            # preferences. The real Tapo device id is never sent to the UI.
+            "selection_id": selection_id,
             "name": device.get("alias") or device.get("deviceName") or f"Camera {index + 1}",
             "model": device.get("deviceModel") or "<n/d>",
             "status": cloud_status,
@@ -1447,7 +1461,22 @@ class CloudAppContext:
         if theme not in VALID_THEMES:
             raise ValueError("theme must be system, light, or dark")
         with self.lock:
-            self.app_settings = {"theme": theme}
+            self.app_settings["theme"] = theme
+            save_app_settings(self.app_settings)
+            return dict(self.app_settings)
+
+    def set_hidden_camera_ids(self, camera_ids: object) -> dict:
+        if not isinstance(camera_ids, list):
+            raise ValueError("hidden_camera_ids must be a list")
+        hidden = sorted(
+            {
+                camera_id.strip()
+                for camera_id in camera_ids
+                if isinstance(camera_id, str) and camera_id.strip()
+            }
+        )
+        with self.lock:
+            self.app_settings["hidden_camera_ids"] = hidden
             save_app_settings(self.app_settings)
             return dict(self.app_settings)
 
@@ -1915,10 +1944,18 @@ class Handler(BaseHTTPRequestHandler):
         if request_path == "/api/settings":
             try:
                 payload = self.read_json_body()
-                theme = payload.get("theme")
-                if not isinstance(theme, str):
-                    raise ValueError("theme is required")
-                self.send_json(self.context.set_theme(theme))
+                if "theme" in payload:
+                    theme = payload.get("theme")
+                    if not isinstance(theme, str):
+                        raise ValueError("theme is required")
+                    settings = self.context.set_theme(theme)
+                elif "hidden_camera_ids" in payload:
+                    settings = self.context.set_hidden_camera_ids(
+                        payload.get("hidden_camera_ids")
+                    )
+                else:
+                    raise ValueError("a supported setting is required")
+                self.send_json(settings)
             except (OSError, ValueError) as exc:
                 self.send_json({"ok": False, "error": str(exc)}, 400)
             return

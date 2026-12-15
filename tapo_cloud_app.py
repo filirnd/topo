@@ -53,6 +53,11 @@ PRODUCT_NAME = "Topo - desktop app for Tapo camera"
 VALID_THEMES = {"system", "light", "dark"}
 STREAM_START_TIMEOUT = 12.0
 NATIVE_STREAM_RESET = object()
+RELAY_HEARTBEAT_SECONDS = 20.0
+RELAY_ACK_PARTS = 25
+RELAY_IDLE_SECONDS = 20.0
+NATIVE_QUEUE_SIZE = 32
+NATIVE_FRAGMENT_CACHE_SIZE = 30
 STREAM_RESOLUTION = os.environ.get("TOPO_STREAM_RESOLUTION", "HD").strip().upper()
 if STREAM_RESOLUTION not in {"HD", "SD"}:
     STREAM_RESOLUTION = "HD"
@@ -219,6 +224,75 @@ class _MulawTsExtractor:
         return payload[:take]
 
 
+class _FragmentedMp4Assembler:
+    """Turn arbitrary fMP4 pipe reads into complete media fragments.
+
+    A browser can reconnect in the middle of a pipe read. Sending the raw
+    read buffer to that client may split an MP4 box, so keep the init segment
+    and emit one complete ``moof+mdat`` unit at a time.
+    """
+
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+        self.init_segment = b""
+        self._fragment = bytearray()
+        self._init_emitted = False
+
+    @staticmethod
+    def _box_size(data: bytearray) -> tuple[int, bytes] | None:
+        if len(data) < 8:
+            return None
+        size = int.from_bytes(data[:4], "big")
+        box_type = bytes(data[4:8])
+        header_size = 8
+        if size == 1:
+            if len(data) < 16:
+                return None
+            size = int.from_bytes(data[8:16], "big")
+            header_size = 16
+        elif size == 0:
+            # A size-zero box extends to EOF, which cannot be complete on a
+            # live pipe. Treat it as incomplete rather than buffering forever.
+            return None
+        if size < header_size or size > len(data):
+            return None
+        return size, box_type
+
+    def feed(self, data: bytes) -> list[bytes]:
+        self.buffer.extend(data)
+        emitted: list[bytes] = []
+
+        if not self.init_segment:
+            offset = 0
+            while True:
+                box = self._box_size(self.buffer[offset:])
+                if box is None:
+                    break
+                size, box_type = box
+                if box_type == b"moof":
+                    self.init_segment = bytes(self.buffer[:offset])
+                    del self.buffer[:offset]
+                    break
+                offset += size
+
+        while self.init_segment:
+            box = self._box_size(self.buffer)
+            if box is None:
+                break
+            size, box_type = box
+            self._fragment.extend(self.buffer[:size])
+            del self.buffer[:size]
+            if box_type == b"mdat":
+                fragment = bytes(self._fragment)
+                self._fragment.clear()
+                if not self._init_emitted:
+                    emitted.append(self.init_segment + fragment)
+                    self._init_emitted = True
+                else:
+                    emitted.append(fragment)
+        return emitted
+
+
 class CloudMediaWorker:
     """Keep one cloud relay and one FFmpeg decoder per camera."""
 
@@ -243,55 +317,57 @@ class CloudMediaWorker:
         self.native_process: subprocess.Popen | None = None
         self.native_video_running = False
         self.native_init_segment = b""
+        self.native_fragments: list[bytes] = []
+        self.relay_pause = threading.Event()
+        self.idle_since: float | None = None
         self.thread.start()
 
     def subscribe(self) -> queue.Queue[bytes]:
         subscriber: queue.Queue[bytes] = queue.Queue(maxsize=2)
         with self.lock:
             self.subscribers.add(subscriber)
+            self.idle_since = None
         self.wake.set()
         return subscriber
 
     def unsubscribe(self, subscriber: queue.Queue[bytes]) -> None:
         with self.lock:
             self.subscribers.discard(subscriber)
+            self._update_idle_state_locked()
+        self.wake.set()
 
     def subscribe_audio(self) -> queue.Queue[bytes]:
         subscriber: queue.Queue[bytes] = queue.Queue(maxsize=32)
         with self.lock:
-            first_audio_subscriber = not self.audio_subscribers
             self.audio_subscribers.add(subscriber)
-        # The relay setup snapshots whether audio is needed. If live video
-        # already opened the relay without audio, wake alone cannot add an
-        # encoder to that existing session; force a per-camera reconnect so
-        # _relay_once() starts with needs_audio_decoder=True.
-        if first_audio_subscriber:
-            self._interrupt_relay()
+            self.idle_since = None
+        # Audio is attached dynamically to the existing relay. Reconnecting
+        # here used to interrupt an already healthy video preview.
         self.wake.set()
         return subscriber
 
     def unsubscribe_audio(self, subscriber: queue.Queue[bytes]) -> None:
         with self.lock:
             self.audio_subscribers.discard(subscriber)
+            self._update_idle_state_locked()
+        self.wake.set()
 
     def subscribe_native_video(self) -> queue.Queue[bytes]:
-        subscriber: queue.Queue[bytes] = queue.Queue()
+        subscriber: queue.Queue[bytes] = queue.Queue(maxsize=NATIVE_QUEUE_SIZE)
         with self.lock:
             self.native_video_subscribers.add(subscriber)
-            native_video_running = self.native_video_running
             init_segment = self.native_init_segment
-            if not native_video_running:
-                # A fresh remuxer must produce a new init segment. Do not give
-                # a new subscriber an init header belonging to an old relay.
-                self.native_init_segment = b""
-                init_segment = b""
-        if init_segment:
-            subscriber.put_nowait(init_segment)
+            cached_fragments = tuple(self.native_fragments)
+            self.idle_since = None
+        # Seed late subscribers with the init segment and complete recent
+        # fragments. They can then join the current relay without forcing a
+        # reconnect or receiving a partial MP4 box.
+        for chunk in ((init_segment,) if init_segment else ()) + cached_fragments:
+            try:
+                subscriber.put_nowait(chunk)
+            except queue.Full:
+                break
         self.last_error = ""
-        # The remuxer needs the beginning of a fresh MPEG-TS stream so it can
-        # copy the H.264 configuration into the fragmented MP4 init segment.
-        if not native_video_running:
-            self._interrupt_relay()
         self.wake.set()
         return subscriber
 
@@ -306,6 +382,7 @@ class CloudMediaWorker:
             subscribers = tuple(self.native_video_subscribers)
             self.native_video_running = False
             self.native_init_segment = b""
+            self.native_fragments.clear()
         for subscriber in subscribers:
             try:
                 while True:
@@ -320,6 +397,31 @@ class CloudMediaWorker:
     def unsubscribe_native_video(self, subscriber: queue.Queue[bytes]) -> None:
         with self.lock:
             self.native_video_subscribers.discard(subscriber)
+            self._update_idle_state_locked()
+        self.wake.set()
+
+    def _update_idle_state_locked(self) -> None:
+        if self.subscribers or self.audio_subscribers or self.native_video_subscribers:
+            self.idle_since = None
+        elif self.idle_since is None:
+            self.idle_since = time.monotonic()
+
+    def _has_stream_consumers(self) -> bool:
+        with self.lock:
+            return bool(
+                self.subscribers
+                or self.audio_subscribers
+                or self.native_video_subscribers
+            )
+
+    def pause_relay(self) -> None:
+        """Temporarily stop live relay traffic while SD playback is active."""
+        self.relay_pause.set()
+        self._interrupt_relay()
+
+    def resume_relay(self) -> None:
+        self.relay_pause.clear()
+        self.wake.set()
 
     def start_native_player(self) -> dict:
         player_path = native_player_path()
@@ -349,10 +451,8 @@ class CloudMediaWorker:
                 name="tapo-native-player-log",
                 daemon=True,
             ).start()
-        # A native MPEG-TS decoder must see the beginning of a fresh stream
-        # (PAT/PMT). If the browser relay is already running, interrupt it so
-        # the worker reconnects and sends the complete stream to both outputs.
-        self._interrupt_relay()
+        # Join the current MPEG-TS relay. The decoder will receive the next
+        # PAT/PMT without interrupting browser viewers already connected.
         self.wake.set()
         return self.native_player_status()
 
@@ -478,6 +578,9 @@ class CloudMediaWorker:
 
     def _run(self) -> None:
         while not self.stop.is_set():
+            if self.relay_pause.is_set():
+                time.sleep(0.5)
+                continue
             with self.lock:
                 has_subscribers = bool(
                     self.subscribers or self.audio_subscribers or self.native_video_subscribers
@@ -590,6 +693,23 @@ class CloudMediaWorker:
                     tls_socket.sendall(raw_request)
                     buffer = bytearray()
                     self._read_http_headers(tls_socket, buffer)
+                    # Newer C200 firmware waits for the application-level
+                    # preview request before emitting a media part.
+                    self._send_relay_control(
+                        tls_socket,
+                        {
+                            "type": "request",
+                            "seq": 1,
+                            "params": {
+                                "method": "get",
+                                "preview": {
+                                    "channels": [0],
+                                    "resolutions": [STREAM_RESOLUTION],
+                                    "audio": ["default"],
+                                },
+                            },
+                        },
+                    )
                     # The JPEG decoder is needed only by the legacy MJPEG
                     # subscribers. Audio extraction reads the relay MPEG-TS
                     # directly; starting this decoder for audio-only clients
@@ -652,61 +772,45 @@ class CloudMediaWorker:
                         with self.lock:
                             self.native_video_running = True
                             self.native_init_segment = b""
-                        native_video_ffmpeg = subprocess.Popen(
-                            [
-                                self.client_ffmpeg,
-                                "-hide_banner",
-                                "-loglevel",
-                                "error",
-                                "-fflags",
-                                "nobuffer",
-                                "-flags",
-                                "low_delay",
-                                "-analyzeduration",
-                                "0",
-                                "-probesize",
-                                "32768",
-                                "-f",
-                                "mpegts",
-                                "-i",
-                                "pipe:0",
-                                "-map",
-                                "0:v:0",
-                                "-c:v",
-                                "copy",
-                                "-an",
-                                "-flush_packets",
-                                "1",
-                                "-muxdelay",
-                                "0",
-                                "-muxpreload",
-                                "0",
-                                "-movflags",
-                                # Flush every encoded frame instead of waiting
-                                # for the camera's next keyframe. The C200 GOP
-                                # is roughly two seconds; keyframe-only MP4
-                                # fragments therefore make a browser player
-                                # sit about two seconds behind the live edge.
-                                "+empty_moov+default_base_moof+frag_every_frame",
-                                "-f",
-                                "mp4",
-                                "pipe:1",
-                            ],
-                            stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                            bufsize=0,
+                            self.native_fragments.clear()
+                        native_video_ffmpeg, native_video_thread = self._start_native_video_remuxer()
+                    tls_socket.settimeout(1)
+                    part_count = 0
+                    control_sequence = 2
+                    session_id = ""
+                    next_heartbeat = time.monotonic() + RELAY_HEARTBEAT_SECONDS
+
+                    def heartbeat_if_due() -> None:
+                        nonlocal control_sequence, next_heartbeat
+                        if time.monotonic() < next_heartbeat:
+                            return
+                        self._send_relay_control(
+                            tls_socket,
+                            {
+                                "type": "notification",
+                                "params": {"event_type": "heartbeat"},
+                            },
+                            sequence=control_sequence,
                         )
-                        native_video_thread = threading.Thread(
-                            target=self._read_native_video,
-                            args=(native_video_ffmpeg,),
-                            name="tapo-native-video-reader",
-                            daemon=True,
-                        )
-                        native_video_thread.start()
-                    tls_socket.settimeout(20)
+                        control_sequence += 1
+                        next_heartbeat = time.monotonic() + RELAY_HEARTBEAT_SECONDS
+
                     while not self.stop.is_set():
-                        boundary = self._read_line(tls_socket, buffer)
+                        if self.relay_pause.is_set():
+                            return
+                        if not self._has_stream_consumers():
+                            with self.lock:
+                                idle_since = self.idle_since
+                            if (
+                                idle_since is not None
+                                and time.monotonic() - idle_since >= RELAY_IDLE_SECONDS
+                            ):
+                                return
+                        try:
+                            boundary = self._read_line(tls_socket, buffer)
+                        except socket.timeout:
+                            heartbeat_if_due()
+                            continue
                         if not boundary:
                             continue
                         if boundary in (b"\r", b"\n"):
@@ -728,12 +832,31 @@ class CloudMediaWorker:
                         if part_headers.get("x-if-encrypt") == "1":
                             raise RuntimeError("relay video is encrypted: decoder is not available yet")
                         length = int(part_headers.get("content-length", "0"))
-                        # `/v2/relay/request` is a video-only request. Some
-                        # relay nodes have returned an incomplete or unusual
-                        # Content-Type value, but the payload is still the
-                        # MPEG-TS video stream. The length and encryption flag
-                        # are the reliable framing signals here.
-                        is_video = length > 0
+                        content_type = part_headers.get("content-type", "").lower()
+                        data_sequence = part_headers.get("x-data-sequence", "")
+                        session_id = part_headers.get("x-session-id", session_id)
+                        is_control = "json" in content_type
+                        payload = b""
+                        if is_control:
+                            payload = self._read_exact(tls_socket, buffer, length)
+                            try:
+                                control = json.loads(payload.decode("utf-8"))
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                control = {}
+                            if isinstance(control, dict):
+                                session_id = self._relay_session_id(control, session_id)
+                                params = control.get("params")
+                                event_type = (
+                                    str(params.get("event_type", ""))
+                                    if isinstance(params, dict)
+                                    else ""
+                                )
+                                if event_type == "connection_closed":
+                                    raise RuntimeError("relay reported connection_closed")
+                        is_video = length > 0 and not is_control
+                        part_count += 1
+                        if audio_ffmpeg is None and self._has_audio_subscribers():
+                            audio_ffmpeg, audio_thread = self._start_audio_encoder()
                         # The native player can be opened after this relay has
                         # already started for the browser preview. Resolve it
                         # for every part so the new player joins the existing
@@ -748,6 +871,16 @@ class CloudMediaWorker:
                             self.native_player_status()
                             current_native_process = None
                         native_process = current_native_process
+                        with self.lock:
+                            native_needed_now = bool(self.native_video_subscribers)
+                        if (
+                            native_needed_now
+                            and (
+                                native_video_ffmpeg is None
+                                or native_video_ffmpeg.poll() is not None
+                            )
+                        ):
+                            native_video_ffmpeg, native_video_thread = self._start_native_video_remuxer()
                         outputs = []
                         if is_video and ffmpeg is not None and ffmpeg.stdin is not None:
                             outputs.append(ffmpeg.stdin)
@@ -767,9 +900,28 @@ class CloudMediaWorker:
                                 outputs,
                                 audio_extractor,
                                 audio_ffmpeg,
+                                heartbeat_if_due,
                             )
                         else:
-                            self._read_exact(tls_socket, buffer, length)
+                            if not is_control:
+                                self._read_exact(tls_socket, buffer, length)
+                        if (
+                            part_count % RELAY_ACK_PARTS == 0
+                            and data_sequence
+                            and session_id
+                        ):
+                            self._send_relay_control(
+                                tls_socket,
+                                {
+                                    "type": "notification",
+                                    "params": {"event_type": "stream_sequence"},
+                                },
+                                sequence=control_sequence,
+                                data_received=data_sequence,
+                                session_id=session_id,
+                            )
+                            control_sequence += 1
+                        heartbeat_if_due()
                     with self.relay_lock:
                         if self.relay_socket is tls_socket:
                             self.relay_socket = None
@@ -824,6 +976,38 @@ class CloudMediaWorker:
                 if audio_thread is not None:
                     audio_thread.join(timeout=2)
 
+    @staticmethod
+    def _relay_session_id(payload: dict, current: str) -> str:
+        params = payload.get("params")
+        candidates = [payload.get("session_id"), payload.get("sessionId")]
+        if isinstance(params, dict):
+            candidates.extend([params.get("session_id"), params.get("sessionId")])
+        return next((str(value) for value in candidates if value), current)
+
+    @staticmethod
+    def _send_relay_control(
+        sock: ssl.SSLSocket,
+        payload: dict,
+        *,
+        sequence: int | None = None,
+        data_received: str = "",
+        session_id: str = "",
+    ) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = [
+            b"----client-stream-boundary--\r\n",
+            b"Content-Type: application/json\r\n",
+            b"X-Data-Window-Size: 50\r\n",
+        ]
+        if sequence is not None:
+            headers.append(f"X-Data-Sequence: {sequence}\r\n".encode("ascii"))
+        if data_received:
+            headers.append(f"X-Data-Received: {data_received}\r\n".encode("ascii"))
+        if session_id:
+            headers.append(f"X-Session-Id: {session_id}\r\n".encode("ascii"))
+        headers.append(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
+        sock.sendall(b"".join(headers) + body + b"\r\n")
+
     def _has_audio_subscribers(self) -> bool:
         with self.lock:
             return bool(self.audio_subscribers)
@@ -874,6 +1058,58 @@ class CloudMediaWorker:
         reader.start()
         return encoder, reader
 
+    def _start_native_video_remuxer(self) -> tuple[subprocess.Popen, threading.Thread]:
+        with self.lock:
+            self.native_video_running = True
+        remuxer = subprocess.Popen(
+            [
+                self.client_ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-analyzeduration",
+                "0",
+                "-probesize",
+                "32768",
+                "-f",
+                "mpegts",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+                "-c:v",
+                "copy",
+                "-an",
+                "-flush_packets",
+                "1",
+                "-muxdelay",
+                "0",
+                "-muxpreload",
+                "0",
+                "-movflags",
+                "+empty_moov+default_base_moof+frag_every_frame",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        reader = threading.Thread(
+            target=self._read_native_video,
+            args=(remuxer,),
+            name="tapo-native-video-reader",
+            daemon=True,
+        )
+        reader.start()
+        return remuxer, reader
+
     @staticmethod
     def _read_http_headers(sock: ssl.SSLSocket, buffer: bytearray) -> bytes:
         while b"\r\n\r\n" not in buffer and len(buffer) < 65536:
@@ -921,12 +1157,18 @@ class CloudMediaWorker:
         outputs: list,
         audio_extractor: _MulawTsExtractor | None = None,
         audio_ffmpeg: subprocess.Popen | None = None,
+        on_timeout=None,
     ) -> None:
         """Forward a video part while it arrives instead of buffering its I-frame."""
         remaining = length
         while remaining:
             if not buffer:
-                chunk = sock.recv(min(8192, remaining))
+                try:
+                    chunk = sock.recv(min(8192, remaining))
+                except socket.timeout:
+                    if on_timeout is not None:
+                        on_timeout()
+                    continue
                 if not chunk:
                     raise EOFError("relay closed during a video packet")
                 buffer.extend(chunk)
@@ -978,25 +1220,23 @@ class CloudMediaWorker:
         if ffmpeg.stdout is None:
             return
         read1 = getattr(ffmpeg.stdout, "read1", ffmpeg.stdout.read)
-        init_buffer = bytearray()
-        init_segment_saved = False
+        assembler = _FragmentedMp4Assembler()
         while True:
             chunk = read1(16384)
             if not chunk:
                 return
-            if not init_segment_saved:
-                init_buffer.extend(chunk)
-                # The fragmented MP4 stream starts with ftyp + moov and then
-                # the first moof. Cache the bytes before that first moof so a
-                # browser subscribing after remuxer startup can still receive
-                # a complete Media Source initialization segment.
-                moof = init_buffer.find(b"moof")
-                if moof >= 4:
-                    init_segment = bytes(init_buffer[: moof - 4])
-                    with self.lock:
+            for unit in assembler.feed(chunk):
+                init_segment = assembler.init_segment
+                fragment = unit[len(init_segment) :] if init_segment and unit.startswith(init_segment) else unit
+                with self.lock:
+                    if init_segment and not self.native_init_segment:
                         self.native_init_segment = init_segment
-                    init_segment_saved = True
-            self._broadcast_native_video(chunk)
+                    if fragment:
+                        self.native_fragments.append(fragment)
+                        del self.native_fragments[:-NATIVE_FRAGMENT_CACHE_SIZE]
+                # The first unit contains init+fragment; later units contain
+                # only complete media fragments.
+                self._broadcast_native_video(unit)
 
     def _read_audio(self, ffmpeg: subprocess.Popen) -> None:
         if ffmpeg.stdout is None:
@@ -1224,6 +1464,13 @@ class CloudAppState:
                 self.recording_active.pop(index, None)
             self.recording_jobs[job_id] = job
             self.recording_active[index] = job_id
+        # Tapo cameras expose a single cloud playback slot. Release the live
+        # relay before requesting an SD clip and keep it paused for the whole
+        # preparation job; otherwise playback may fail with passthrough -52207.
+        with self.workers_lock:
+            live_worker = self.workers.get(index)
+        if live_worker is not None:
+            live_worker.pause_relay()
         thread = threading.Thread(
             target=self._prepare_recording,
             args=(job_id, index, start, end),
@@ -1248,6 +1495,9 @@ class CloudAppState:
             update_job(progress=max(0, min(progress, 99)), message=message)
 
         try:
+            # Give the cloud relay time to release the camera's live media
+            # slot before starting SD playback.
+            time.sleep(2.5)
             bytes_written = self.client.download_recording(
                 self.base_url,
                 self.devices[index],
@@ -1348,6 +1598,10 @@ class CloudAppState:
             with self.recording_jobs_lock:
                 if self.recording_active.get(index) == job_id:
                     self.recording_active.pop(index, None)
+            with self.workers_lock:
+                live_worker = self.workers.get(index)
+            if live_worker is not None:
+                live_worker.resume_relay()
 
     def recording_job(self, job_id: str) -> dict | None:
         with self.recording_jobs_lock:
@@ -1686,12 +1940,11 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     first_chunk = subscriber.get(timeout=min(1.0, remaining))
                 except queue.Empty:
-                    # Opening low-latency mode intentionally interrupts an
-                    # existing browser relay. Its first EOF is transient;
-                    # wait for the worker to establish the fresh relay.
+                    if worker.last_error:
+                        raise RuntimeError(worker.last_error)
                     continue
                 if first_chunk is NATIVE_STREAM_RESET:
-                    raise ConnectionError("native video relay reset")
+                    raise RuntimeError(worker.last_error or "native video relay reset")
 
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")

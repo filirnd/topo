@@ -2,6 +2,21 @@
 
 All notable changes to Topo are documented here.
 
+## [0.2.1] - 2026-12-15
+
+### Improved
+
+- Improved compatibility with newer Tapo C200 firmware and long-running cloud relay sessions.
+- Improved multi-viewer and live-audio handling without unnecessarily restarting video.
+- Improved SD-card timeline discovery with paginated searches for cameras with many recordings.
+- Improved low-latency playback recovery by joining with complete fragmented-MP4 media units.
+
+### Fixed
+
+- Fixed relay control messages being treated as video data.
+- Fixed offline camera streams returning an empty response instead of a recoverable stream error.
+- Fixed SD playback relay conflicts by releasing the live relay before starting a recording.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

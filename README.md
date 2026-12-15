@@ -59,6 +59,8 @@ needs to be opened manually.
 - Persistent camera visibility selection with a camera management dialog.
 - Play complete recording videos from the camera SD card.
 - Download selected SD-card recordings as MP4 files.
+- Improved relay compatibility with newer C200 firmware, including preview
+  negotiation, keepalive messages, and sequence acknowledgements.
 
 Live audio can be enabled independently for each camera after an explicit user
 click. When enabled, the live audio volume can be adjusted independently for
@@ -75,6 +77,10 @@ The following model has been tested with Topo:
 SD-card recording search and cloud playback have also been tested on two Tapo
 C200 cameras with local recordings available. SD-card playback, audio, and MP4
 downloads are supported for the tested recordings.
+
+The 0.2.1 release also improves relay compatibility for newer C200 firmware,
+long-running streams, multiple viewers, live audio, and cameras with many SD
+recordings.
 
 More testers are welcome. If you use another Tapo camera model, please open an
 issue with the model name, firmware version, and which features work. Do not

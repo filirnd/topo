@@ -705,28 +705,46 @@ class TapoCloud:
         user_id = user_result.get("user_id")
         if not user_id:
             raise RuntimeError("camera returned no playback user id")
-        responses = self.services_sync(
-            base_url,
-            device,
-            [
-                {
-                    "method": "searchVideoOfDay",
-                    "params": {
-                        "playback": {
-                            "search_video_utility": {
-                                "channel": 0,
-                                "date": date,
-                                "end_index": 999999999,
-                                "id": int(user_id),
-                                "start_index": 0,
+        # Newer C200 firmware can return an empty response when the requested
+        # range is effectively unbounded. The mobile app paginates this call;
+        # use bounded pages and stop once the camera returns a short page.
+        page_size = 50
+        page_results: list[dict] = []
+        previous_page: str | None = None
+        for page_start in range(0, 10000, page_size):
+            responses = self.services_sync(
+                base_url,
+                device,
+                [
+                    {
+                        "method": "searchVideoOfDay",
+                        "params": {
+                            "playback": {
+                                "search_video_utility": {
+                                    "channel": 0,
+                                    "date": date,
+                                    "end_index": page_start + page_size - 1,
+                                    "id": int(user_id),
+                                    "start_index": page_start,
+                                }
                             }
-                        }
-                    },
-                }
-            ],
-            fresh_connection=True,
-        )
-        result = self._camera_service_result(responses, "searchVideoOfDay")
+                        },
+                    }
+                ],
+                fresh_connection=True,
+            )
+            page = self._camera_service_result(responses, "searchVideoOfDay")
+            items = page.get("playback", {}).get("search_video_results", [])
+            if not isinstance(items, list) or not items:
+                break
+            page_signature = json.dumps(items, sort_keys=True, default=str)
+            if page_signature == previous_page:
+                break
+            previous_page = page_signature
+            page_results.extend(item for item in items if isinstance(item, dict))
+            if len(items) < page_size:
+                break
+        result = {"playback": {"search_video_results": page_results}}
         day_start = datetime.strptime(date, "%Y%m%d").replace(tzinfo=camera_tz)
         day_end = day_start + timedelta(days=1)
         clips: list[dict] = []
@@ -765,15 +783,30 @@ class TapoCloud:
         }
 
     @staticmethod
-    def _recording_control_frame(payload: str) -> bytes:
+    def _recording_control_frame(
+        payload: str,
+        *,
+        sequence: int | None = None,
+        data_received: str = "",
+        session_id: str = "",
+    ) -> bytes:
         body = payload.encode("utf-8")
+        headers = [
+            b"----client-stream-boundary--\r\n",
+            b"Content-Type: application/json\r\n",
+            b"X-Data-Window-Size: 40\r\n",
+        ]
+        if sequence is not None:
+            headers.append(f"X-Data-Sequence: {sequence}\r\n".encode("ascii"))
+        if data_received:
+            headers.append(f"X-Data-Received: {data_received}\r\n".encode("ascii"))
+        if session_id:
+            headers.append(f"X-Session-Id: {session_id}\r\n".encode("ascii"))
         return (
             # The relay's multipart header contains the boundary marker with
             # two dashes; each client part adds the multipart delimiter's two
             # additional dashes, matching the Android playback client.
-            b"----client-stream-boundary--\r\n"
-            b"Content-Type: application/json\r\n"
-            b"X-Data-Window-Size: 40\r\n"
+            headers[0] + b"".join(headers[1:])
             + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
             + body
             + b"\r\n"
@@ -811,7 +844,7 @@ class TapoCloud:
     @classmethod
     def _recording_read_part(
         cls, sock: socket.socket, buffer: bytearray
-    ) -> tuple[str, bytes]:
+    ) -> tuple[str, bytes, dict[str, str]]:
         while True:
             line = cls._recording_read_line(sock, buffer)
             if b"--device-stream-boundary--" in line:
@@ -830,7 +863,7 @@ class TapoCloud:
             buffer.extend(chunk)
         payload = bytes(buffer[:length])
         del buffer[:length]
-        return headers.get("content-type", ""), payload
+        return headers.get("content-type", ""), payload, headers
 
     def download_recording(
         self,
@@ -931,6 +964,9 @@ class TapoCloud:
         buffer = bytearray()
         pts = _MpegTsPtsTracker()
         requested_seconds = max(end - start, 1)
+        part_count = 0
+        control_sequence = sequence + 1
+        session_id = ""
         with socket.create_connection((dial_host, parsed.port or 443), timeout=20) as plain:
             with self.verify_context.wrap_socket(plain, server_hostname=host) as sock:
                 try:
@@ -960,11 +996,14 @@ class TapoCloud:
                         deadline = time.monotonic() + max(requested_seconds + 180, 180)
                         while time.monotonic() < deadline:
                             try:
-                                content_type, payload = self._recording_read_part(sock, buffer)
+                                content_type, payload, part_headers = self._recording_read_part(sock, buffer)
                             except socket.timeout:
                                 if bytes_written:
                                     break
                                 raise
+                            part_count += 1
+                            data_sequence = part_headers.get("x-data-sequence", "")
+                            session_id = part_headers.get("x-session-id", session_id)
                             if "video/mp2t" in content_type:
                                 output.write(payload)
                                 bytes_written += len(payload)
@@ -985,10 +1024,41 @@ class TapoCloud:
                                     break
                             elif "application/json" in content_type:
                                 text = payload.decode("latin-1", "replace")
+                                try:
+                                    control = json.loads(text)
+                                except json.JSONDecodeError:
+                                    control = {}
+                                if isinstance(control, dict):
+                                    session_id = str(
+                                        control.get("session_id")
+                                        or control.get("sessionId")
+                                        or session_id
+                                    )
+                                    params = control.get("params")
+                                    if isinstance(params, dict):
+                                        session_id = str(
+                                            params.get("session_id")
+                                            or params.get("sessionId")
+                                            or session_id
+                                        )
                                 if "error_code" in text and '"error_code":0' not in text:
                                     raise RuntimeError("camera refused the recording playback")
                                 if "playback_done" in text or "playfinished" in text:
                                     break
+                            if (
+                                part_count % 25 == 0
+                                and data_sequence
+                                and session_id
+                            ):
+                                sock.sendall(
+                                    self._recording_control_frame(
+                                        '{"type":"notification","params":{"event_type":"stream_sequence"}}',
+                                        sequence=control_sequence,
+                                        data_received=data_sequence,
+                                        session_id=session_id,
+                                    )
+                                )
+                                control_sequence += 1
                 finally:
                     # The relay releases the camera's single playback slot when
                     # it gets the stop frame. A failed download must not leave it

@@ -35,11 +35,16 @@
   </keywords>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/filirnd/topo/6957c5c9308f42674b35e89dc129726444614477/docs/screen.png</image>
+      <image>https://raw.githubusercontent.com/filirnd/topo/main/docs/screen.png</image>
       <caption>Topo dashboard with multiple camera previews and controls</caption>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.1" date="2026-12-15">
+      <description>
+        <p>Improved relay compatibility with newer C200 firmware, long-running streams, multiple viewers, live audio, and paginated SD-card recording searches.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-15">
       <description>
         <p>Added persistent camera visibility selection and improved single-camera window layout.</p>

@@ -55,6 +55,7 @@ needs to be opened manually.
 - Per-camera fullscreen mode.
 - Stream loading state, error state, and retry button.
 - Responsive layout for different window sizes.
+- Persistent System, Light, and Dark theme setting.
 - Play complete recording videos from the camera SD card.
 - Download selected SD-card recordings as MP4 files.
 

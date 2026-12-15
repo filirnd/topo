@@ -1,2 +1,15 @@
 #!/bin/sh
+
+# WebKitGTK's DMA-BUF renderer can hang on Linux Mint/Cinnamon systems,
+# especially with proprietary NVIDIA drivers, leaving a white window while
+# WebKitWebProcess consumes a CPU core. Keep the workaround scoped to
+# Cinnamon; users can explicitly override it with WEBKIT_DISABLE_DMABUF_RENDERER.
+desktop="${XDG_CURRENT_DESKTOP:-} ${XDG_SESSION_DESKTOP:-}"
+case "$desktop" in
+    *Cinnamon*|*cinnamon*)
+        : "${WEBKIT_DISABLE_DMABUF_RENDERER:=1}"
+        export WEBKIT_DISABLE_DMABUF_RENDERER
+        ;;
+esac
+
 exec python3 /app/share/topo/tapo_desktop.py "$@"

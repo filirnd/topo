@@ -2,6 +2,12 @@
 
 All notable changes to Topo are documented here.
 
+## [0.1.8] - 2026-12-15
+
+### Fixed
+
+- Fixed a Flatpak blank window and high WebKit CPU usage on Linux Mint/Cinnamon systems affected by the WebKit DMA-BUF renderer.
+
 ## [0.1.7] - 2026-10-26
 
 ### Fixed

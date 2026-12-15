@@ -49,11 +49,43 @@ ICON_PATH = ROOT / "tapo-cloud-viewer.png"
 if not ICON_PATH.exists():
     ICON_PATH = ROOT / "io.github.filirnd.topo.png"
 PRODUCT_NAME = "Topo - desktop app for Tapo camera"
+VALID_THEMES = {"system", "light", "dark"}
 STREAM_START_TIMEOUT = 12.0
 NATIVE_STREAM_RESET = object()
 STREAM_RESOLUTION = os.environ.get("TOPO_STREAM_RESOLUTION", "HD").strip().upper()
 if STREAM_RESOLUTION not in {"HD", "SD"}:
     STREAM_RESOLUTION = "HD"
+
+
+def app_settings_path() -> Path:
+    """Return the per-user settings path for the current platform."""
+    if os.name == "nt":
+        state_home = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        root = Path(state_home) if state_home else Path.home() / "AppData" / "Local"
+        return root / "Topo" / "state" / "settings.json"
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(config_home) if config_home else Path.home() / ".config"
+    return root / "topo" / "settings.json"
+
+
+def load_app_settings() -> dict:
+    """Load non-sensitive UI settings, falling back to the system theme."""
+    path = app_settings_path()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+        return {"theme": "system"}
+    theme = value.get("theme") if isinstance(value, dict) else None
+    return {"theme": theme if theme in VALID_THEMES else "system"}
+
+
+def save_app_settings(settings: dict) -> None:
+    """Persist non-sensitive UI settings atomically."""
+    path = app_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
 
 
 def native_player_path() -> Path | None:
@@ -1362,6 +1394,7 @@ class CloudAppContext:
         self.lock = threading.RLock()
         self.state: CloudAppState | None = None
         self.pending_mfa: dict | None = None
+        self.app_settings = load_app_settings()
         if fresh_login:
             clear_session()
             reset_terminal_uuid()
@@ -1405,6 +1438,18 @@ class CloudAppContext:
                 if self.pending_mfa
                 else [],
             }
+
+    def settings_info(self) -> dict:
+        with self.lock:
+            return dict(self.app_settings)
+
+    def set_theme(self, theme: str) -> dict:
+        if theme not in VALID_THEMES:
+            raise ValueError("theme must be system, light, or dark")
+        with self.lock:
+            self.app_settings = {"theme": theme}
+            save_app_settings(self.app_settings)
+            return dict(self.app_settings)
 
     def login(self, username: str, password: str) -> dict:
         username = username.strip()
@@ -1708,6 +1753,9 @@ class Handler(BaseHTTPRequestHandler):
         if request_path == "/api/session":
             self.send_json(self.context.session_info())
             return
+        if request_path == "/api/settings":
+            self.send_json(self.context.settings_info())
+            return
         if request_path.startswith("/api/recording-jobs/"):
             state = self.require_state()
             if state is None:
@@ -1864,6 +1912,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - required by BaseHTTPRequestHandler
         request_path = urlsplit(self.path).path
+        if request_path == "/api/settings":
+            try:
+                payload = self.read_json_body()
+                theme = payload.get("theme")
+                if not isinstance(theme, str):
+                    raise ValueError("theme is required")
+                self.send_json(self.context.set_theme(theme))
+            except (OSError, ValueError) as exc:
+                self.send_json({"ok": False, "error": str(exc)}, 400)
+            return
         if request_path == "/api/login":
             try:
                 payload = self.read_json_body()

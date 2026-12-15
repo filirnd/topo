@@ -40,6 +40,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.0" date="2026-12-15">
+      <description>
+        <p>Added persistent camera visibility selection and improved single-camera window layout.</p>
+      </description>
+    </release>
     <release version="0.1.8" date="2026-12-15">
       <description>
         <p>Improved Flatpak startup reliability on Linux Mint and Cinnamon systems affected by the WebKit DMA-BUF renderer.</p>

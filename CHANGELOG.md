@@ -2,6 +2,13 @@
 
 All notable changes to Topo are documented here.
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- Added persistent per-installation camera visibility selection.
+- Added a compact single-camera layout that fits the available window height.
+
 ## [0.1.9] - 2026-12-15
 
 ### Added

@@ -2,6 +2,12 @@
 
 All notable changes to Topo are documented here.
 
+## [0.1.9] - 2026-12-15
+
+### Added
+
+- Added a persistent theme setting with System, Light, and Dark modes.
+
 ## [0.1.8] - 2026-12-15
 
 ### Fixed

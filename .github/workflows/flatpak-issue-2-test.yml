@@ -1,0 +1,74 @@
+name: Flatpak issue 2 test build
+
+on:
+  push:
+    branches: [fix/issue-2-flatpak-hybrid-gpu]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build issue 2 Flatpak bundle
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Build unsigned test repository
+        shell: bash
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --user --disable-rofiles-fuse --force-clean \
+            --default-branch=stable --repo=repo \
+            build io.github.filirnd.topo.yml
+          flatpak build-update-repo --generate-static-deltas repo
+
+      - name: Create single-file bundle
+        shell: bash
+        run: |
+          bundle="Topo-issue-2-test-${GITHUB_RUN_NUMBER}.flatpak"
+          flatpak build-bundle repo "$bundle" io.github.filirnd.topo stable \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          sha256sum "$bundle" > SHA256SUMS.txt
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: topo-issue-2-flatpak
+          path: |
+            Topo-issue-2-test-*.flatpak
+            SHA256SUMS.txt
+
+  publish:
+    name: Publish issue 2 test release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download bundle artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: topo-issue-2-flatpak
+          path: release
+
+      - name: Publish GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(find release -maxdepth 1 -name '*.flatpak' -type f -print -quit)"
+          test -n "$bundle"
+          tag="issue-2-test-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            "$bundle" \
+            release/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "Topo issue #2 test ${GITHUB_RUN_NUMBER}" \
+            --notes "Experimental Flatpak build for issue #2. This build disables WebKitGTK DMA-BUF unconditionally to test hybrid GPU compatibility."
